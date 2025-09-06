@@ -1,9 +1,119 @@
-//
-//  ContentView.swift
-//  CompositionalGridLayout
+import SwiftUI
 
-//
+// UI enum for the count picker label only.
+enum LayoutChoiceCount: Int, CaseIterable, Identifiable, Hashable {
+    case one = 1, two, three, four
+    var id: Int { rawValue }
+    var label: String { "Count = \(rawValue)" }
+}
 
+struct LayoutOption: Identifiable, Equatable, Hashable {
+    let id: String      // stable id shown in picker
+    let label: String   // human-friendly
+    let model: LayoutModel
+
+    // Equality + hashing are id-based, so we don't need LayoutModel to conform.
+    static func == (lhs: LayoutOption, rhs: LayoutOption) -> Bool {
+        lhs.id == rhs.id
+    }
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+    }
+}
+
+
+// Catalog that merges built-in strategies with any JSON recipes found in the bundle.
+final class LayoutCatalog: ObservableObject {
+    @Published var options: [LayoutOption] = []
+    @Published var selected: LayoutOption? = nil
+
+    init() {
+        reload()
+    }
+
+    func reload() {
+        var opts: [LayoutOption] = []
+
+        // Built-in strategy options
+        opts.append(.init(id: "auto", label: "Auto", model: .strategy("auto")))
+        opts.append(.init(id: "L1",   label: "L1",   model: .strategy("L1")))
+        opts.append(.init(id: "L2",   label: "L2",   model: .strategy("L2")))
+        opts.append(.init(id: "L3",   label: "L3",   model: .strategy("L3")))
+        opts.append(.init(id: "L4",   label: "L4",   model: .strategy("L4")))
+
+        // JSON recipes discovered in bundle
+        let recipes = RecipeLoader.loadAll() // from CompositionalLayout.swift
+        for r in recipes {
+            opts.append(.init(id: "recipe:\(r.id)", label: r.id, model: .recipe(r)))
+        }
+
+        options = opts
+        if selected == nil { selected = options.first }
+    }
+}
+
+struct ContentView: View {
+    @State private var count: LayoutChoiceCount = .three
+    @StateObject private var catalog = LayoutCatalog()
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+
+                // Count picker
+                Picker("", selection: $count) {
+                    ForEach(LayoutChoiceCount.allCases) { c in
+                        Text(c.label).tag(c)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                // Layout picker (strategies + JSON recipes)
+                if !catalog.options.isEmpty {
+                    // Bind directly to the @Published optional; works because LayoutOption is Hashable
+                    Picker("", selection: $catalog.selected) {
+                        ForEach(catalog.options) { opt in
+                            Text(opt.label).tag(Optional(opt))
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                }
+
+                // Exactly one preview of the chosen layout
+                if let chosen = catalog.selected {
+                    CompositionalLayout(
+                        count: count.rawValue,
+                        model: chosen.model
+                    ) {
+                        // Provide exactly `count` tiles
+                        ForEach(0..<count.rawValue, id: \.self) { _ in
+                            RoundedRectangle(cornerRadius: 12)
+                                .fill(.black.opacity(0.9).gradient)
+                        }
+                    }
+                    // force recomposition if either count or selected layout changes
+                    .id("\(count.rawValue)-\(chosen.id)")
+                    .animation(.bouncy, value: count)
+                    .animation(.bouncy, value: chosen.id)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .navigationTitle("Compositional Grid")
+        }
+    }
+}
+
+#Preview {
+    ContentView()
+}
+
+
+
+/*
 import SwiftUI
 
 enum LayoutChoice: Int, CaseIterable, Identifiable {
@@ -76,7 +186,7 @@ struct ContentView: View {
 #Preview {
     ContentView()
 }
-
+*/
 
 /*
 import SwiftUI
