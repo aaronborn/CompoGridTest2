@@ -1,3 +1,496 @@
+
+import SwiftUI
+
+// UI enum for the count picker label only.
+enum LayoutChoiceCount: Int, CaseIterable, Identifiable, Hashable {
+    case one = 1, two, three, four
+    var id: Int { rawValue }
+    var label: String { "Count = \(rawValue)" }
+}
+
+// Picker option (id-based hash/eq so we don't need LayoutModel Equatable)
+struct LayoutOption: Identifiable, Equatable, Hashable {
+    let id: String
+    let label: String
+    let model: LayoutModel
+    static func == (lhs: LayoutOption, rhs: LayoutOption) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+}
+
+// Catalog merges built-in strategies with JSON recipes
+final class LayoutCatalog: ObservableObject {
+    @Published var options: [LayoutOption] = []
+    @Published var selected: LayoutOption? = nil
+    init() { reload() }
+
+    func reload() {
+        var opts: [LayoutOption] = [
+            .init(id: "auto", label: "Auto", model: .strategy("auto")),
+            .init(id: "L1",   label: "L1",   model: .strategy("L1")),
+            .init(id: "L2",   label: "L2",   model: .strategy("L2")),
+            .init(id: "L3",   label: "L3",   model: .strategy("L3")),
+            .init(id: "L4",   label: "L4",   model: .strategy("L4")),
+        ]
+        for r in RecipeLoader.loadAll() {
+            opts.append(.init(id: "recipe:\(r.id)", label: r.id, model: .recipe(r)))
+        }
+        options = opts
+        if selected == nil { selected = options.first }
+    }
+}
+
+struct ContentView: View {
+    @State private var count: LayoutChoiceCount = .three
+    @StateObject private var catalog = LayoutCatalog()
+
+    // Keep 4 tile models so chosen photos persist when switching layouts
+    @State private var tiles: [TileModel] = [
+        TileModel(symbolName: "photo.on.rectangle.angled"),
+        TileModel(symbolName: "camera.fill"),
+        TileModel(symbolName: "photo"),
+        TileModel(symbolName: "square.stack.3d.down.right")
+    ]
+
+    // Save-to-Photos alert
+    @State private var showAlert = false
+    @State private var alertTitle = ""
+    @State private var alertMessage = ""
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+
+                // Count picker
+                Picker("", selection: $count) {
+                    ForEach(LayoutChoiceCount.allCases) { c in
+                        Text(c.label).tag(c)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                // Layout picker (strategies + JSON recipes)
+                if !catalog.options.isEmpty {
+                    Picker("", selection: $catalog.selected) {
+                        ForEach(catalog.options) { opt in
+                            Text(opt.label).tag(Optional(opt))
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                }
+
+                // One preview of the chosen layout
+                if let chosen = catalog.selected {
+                    composedView(model: chosen.model)
+                        .id("\(count.rawValue)-\(chosen.id)")
+                        .animation(.bouncy, value: count)
+                        .animation(.bouncy, value: chosen.id)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .navigationTitle("Compositional Grid")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        saveComposedImageToPhotos()
+                    } label: {
+                        Label("Save to Photos", systemImage: "square.and.arrow.down")
+                    }
+                }
+            }
+            .alert(alertTitle, isPresented: $showAlert) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(alertMessage)
+            }
+        }
+    }
+
+    // The exact view we show/save
+    @ViewBuilder
+    private func composedView(model: LayoutModel) -> some View {
+        CompositionalLayout(
+            count: count.rawValue,
+            model: model
+        ) {
+            ForEach(Array(tiles.prefix(count.rawValue))) { model in
+                TileItemView(model: model)
+            }
+        }
+    }
+
+    /// Render the composed view to a very high-resolution UIImage and save to Photos.
+    private func saveComposedImageToPhotos() {
+        guard let chosen = catalog.selected else { return }
+
+        // 1) Base logical width we lay out at (match on-screen width minus padding)
+        let baseLogicalWidth = UIScreen.main.bounds.width - 32  // 16pt padding left/right
+
+        // 2) Desired target pixel width for export (tweak as you like)
+        let targetPixelWidth: CGFloat = 3000  // e.g. ~3K px wide output
+
+        // 3) Compute renderer scale to reach target pixel width
+        let scale = max(1, targetPixelWidth / baseLogicalWidth)
+
+        // 4) Build the same view you show on screen, but fix the width and give a background
+        let view = composedView(model: chosen.model)
+            .frame(width: baseLogicalWidth)        // fixes measured width for layout
+            .background(Color.white)               // solid background (no transparency)
+
+        // 5) Render with ImageRenderer at computed scale
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = scale
+        renderer.proposedSize = .init(CGSize(width: baseLogicalWidth, height: .infinity))
+        // ^ Propose the fixed width; height is computed from your layout
+
+        guard let uiImage = renderer.uiImage else {
+            alertTitle = "Error"
+            alertMessage = "Could not render image."
+            showAlert = true
+            return
+        }
+        PhotoLibrarySaver.save(uiImage) { result in
+            DispatchQueue.main.async {
+                switch result {
+                case .success:
+                    let pxW = Int(uiImage.size.width  * uiImage.scale)
+                    let pxH = Int(uiImage.size.height * uiImage.scale)
+                    alertTitle = "Saved"
+                    alertMessage = "Image saved to Photos (\(pxW)×\(pxH) px)."
+                case .failure(let error):
+                    alertTitle = "Not Saved"
+                    alertMessage = error.localizedDescription
+                }
+                showAlert = true
+            }
+        }
+
+        /*
+        // 6) Save to Photos
+        PhotoLibrarySaver.save(uiImage) { result in
+            DispatchQueue.main.async {
+                switch result {
+                case .success:
+                    alertTitle = "Saved"
+                    let actualW = Int(uiImage.size.width)
+                    let actualH = Int(uiImage.size.height)
+                    alertMessage = "Image saved to Photos (\(actualW)×\(actualH) px)."
+                case .failure(let error):
+                    alertTitle = "Not Saved"
+                    alertMessage = error.localizedDescription
+                }
+                showAlert = true
+            }
+        }
+        */
+    }
+}
+
+#Preview { ContentView() }
+
+
+
+/*
+import SwiftUI
+
+// UI enum for the count picker label only.
+enum LayoutChoiceCount: Int, CaseIterable, Identifiable, Hashable {
+    case one = 1, two, three, four
+    var id: Int { rawValue }
+    var label: String { "Count = \(rawValue)" }
+}
+
+// Picker option (id-based hash/eq so we don't need LayoutModel Equatable)
+struct LayoutOption: Identifiable, Equatable, Hashable {
+    let id: String
+    let label: String
+    let model: LayoutModel
+    static func == (lhs: LayoutOption, rhs: LayoutOption) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+}
+
+// Catalog merges built-in strategies with JSON recipes
+final class LayoutCatalog: ObservableObject {
+    @Published var options: [LayoutOption] = []
+    @Published var selected: LayoutOption? = nil
+    init() { reload() }
+
+    func reload() {
+        var opts: [LayoutOption] = [
+            .init(id: "auto", label: "Auto", model: .strategy("auto")),
+            .init(id: "L1",   label: "L1",   model: .strategy("L1")),
+            .init(id: "L2",   label: "L2",   model: .strategy("L2")),
+            .init(id: "L3",   label: "L3",   model: .strategy("L3")),
+            .init(id: "L4",   label: "L4",   model: .strategy("L4")),
+        ]
+        for r in RecipeLoader.loadAll() {
+            opts.append(.init(id: "recipe:\(r.id)", label: r.id, model: .recipe(r)))
+        }
+        options = opts
+        if selected == nil { selected = options.first }
+    }
+}
+
+struct ContentView: View {
+    @State private var count: LayoutChoiceCount = .three
+    @StateObject private var catalog = LayoutCatalog()
+
+    // Keep 4 tile models so chosen photos persist when switching layouts
+    @State private var tiles: [TileModel] = [
+        TileModel(symbolName: "photo.on.rectangle.angled"),
+        TileModel(symbolName: "camera.fill"),
+        TileModel(symbolName: "photo"),
+        TileModel(symbolName: "square.stack.3d.down.right")
+    ]
+
+    // Save-to-Photos alert
+    @State private var showAlert = false
+    @State private var alertTitle = ""
+    @State private var alertMessage = ""
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+
+                // Count picker
+                Picker("", selection: $count) {
+                    ForEach(LayoutChoiceCount.allCases) { c in
+                        Text(c.label).tag(c)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                // Layout picker (strategies + JSON recipes)
+                if !catalog.options.isEmpty {
+                    Picker("", selection: $catalog.selected) {
+                        ForEach(catalog.options) { opt in
+                            Text(opt.label).tag(Optional(opt))
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                }
+
+                // One preview of the chosen layout
+                if let chosen = catalog.selected {
+                    composedView(model: chosen.model)
+                        .id("\(count.rawValue)-\(chosen.id)")
+                        .animation(.bouncy, value: count)
+                        .animation(.bouncy, value: chosen.id)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .navigationTitle("Compositional Grid")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        saveComposedImageToPhotos()
+                    } label: {
+                        Label("Save to Photos", systemImage: "square.and.arrow.down")
+                    }
+                }
+            }
+            .alert(alertTitle, isPresented: $showAlert) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(alertMessage)
+            }
+        }
+    }
+
+    // The exact view we show/save
+    @ViewBuilder
+    private func composedView(model: LayoutModel) -> some View {
+        CompositionalLayout(
+            count: count.rawValue,
+            model: model
+        ) {
+            ForEach(Array(tiles.prefix(count.rawValue))) { model in
+                TileItemView(model: model)
+            }
+        }
+    }
+
+    // Render the composed view to UIImage and save to Photos
+    private func saveComposedImageToPhotos() {
+        guard let chosen = catalog.selected else { return }
+        let view = composedView(model: chosen.model)
+
+        // iOS 16+: SwiftUI ImageRenderer to capture the view
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = UIScreen.main.scale
+
+        guard let uiImage = renderer.uiImage else {
+            alertTitle = "Error"
+            alertMessage = "Could not render image."
+            showAlert = true
+            return
+        }
+
+        PhotoLibrarySaver.save(uiImage) { result in
+            DispatchQueue.main.async {
+                switch result {
+                case .success:
+                    alertTitle = "Saved"
+                    alertMessage = "Image saved to your Photos."
+                case .failure(let error):
+                    alertTitle = "Not Saved"
+                    alertMessage = error.localizedDescription
+                }
+                showAlert = true
+            }
+        }
+    }
+}
+
+#Preview { ContentView() }
+
+*/
+/*
+import SwiftUI
+
+// UI enum for the count picker label only.
+enum LayoutChoiceCount: Int, CaseIterable, Identifiable, Hashable {
+    case one = 1, two, three, four
+    var id: Int { rawValue }
+    var label: String { "Count = \(rawValue)" }
+}
+
+// Picker option (id-based hash/eq so we don't need LayoutModel Equatable)
+struct LayoutOption: Identifiable, Equatable, Hashable {
+    let id: String
+    let label: String
+    let model: LayoutModel
+    static func == (lhs: LayoutOption, rhs: LayoutOption) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+}
+
+// Catalog merges built-in strategies with JSON recipes
+final class LayoutCatalog: ObservableObject {
+    @Published var options: [LayoutOption] = []
+    @Published var selected: LayoutOption? = nil
+    init() { reload() }
+
+    func reload() {
+        var opts: [LayoutOption] = [
+            .init(id: "auto", label: "Auto", model: .strategy("auto")),
+            .init(id: "L1",   label: "L1",   model: .strategy("L1")),
+            .init(id: "L2",   label: "L2",   model: .strategy("L2")),
+            .init(id: "L3",   label: "L3",   model: .strategy("L3")),
+            .init(id: "L4",   label: "L4",   model: .strategy("L4")),
+        ]
+        for r in RecipeLoader.loadAll() {
+            opts.append(.init(id: "recipe:\(r.id)", label: r.id, model: .recipe(r)))
+        }
+        options = opts
+        if selected == nil { selected = options.first }
+    }
+}
+
+struct ContentView: View {
+    @State private var count: LayoutChoiceCount = .three
+    @StateObject private var catalog = LayoutCatalog()
+
+    // Keep 4 tile models so chosen photos persist when switching layouts
+    @State private var tiles: [TileModel] = [
+        TileModel(symbolName: "photo.on.rectangle.angled"),
+        TileModel(symbolName: "camera.fill"),
+        TileModel(symbolName: "photo"),
+        TileModel(symbolName: "square.stack.3d.down.right")
+    ]
+
+    // Share sheet state
+    @State private var shareItems: [Any] = []
+    @State private var isSharing = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+
+                // Count picker
+                Picker("", selection: $count) {
+                    ForEach(LayoutChoiceCount.allCases) { c in
+                        Text(c.label).tag(c)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                // Layout picker (strategies + JSON recipes)
+                if !catalog.options.isEmpty {
+                    Picker("", selection: $catalog.selected) {
+                        ForEach(catalog.options) { opt in
+                            Text(opt.label).tag(Optional(opt))
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                }
+
+                // One preview of the chosen layout
+                if let chosen = catalog.selected {
+                    composedView(model: chosen.model)
+                        .id("\(count.rawValue)-\(chosen.id)")
+                        .animation(.bouncy, value: count)
+                        .animation(.bouncy, value: chosen.id)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .navigationTitle("Compositional Grid")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        exportComposedImage()
+                    } label: {
+                        Label("Export", systemImage: "square.and.arrow.up")
+                    }
+                }
+            }
+            .sheet(isPresented: $isSharing) {
+                ShareSheet(items: shareItems)
+            }
+        }
+    }
+
+    // The exact view we show/export
+    @ViewBuilder
+    private func composedView(model: LayoutModel) -> some View {
+        CompositionalLayout(
+            count: count.rawValue,
+            model: model
+        ) {
+            ForEach(Array(tiles.prefix(count.rawValue))) { model in
+                TileItemView(model: model)
+            }
+        }
+    }
+
+    // Render the composed view to UIImage and open system share sheet
+    private func exportComposedImage() {
+        guard let chosen = catalog.selected else { return }
+        let view = composedView(model: chosen.model)
+
+        // Use SwiftUI ImageRenderer (iOS 16+)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = UIScreen.main.scale
+        if let uiImage = renderer.uiImage {
+            shareItems = [uiImage]
+            isSharing = true
+        }
+    }
+}
+
+#Preview { ContentView() }
+*/
+/*
 import SwiftUI
 
 // UI enum for the count picker label only.
@@ -111,7 +604,7 @@ struct ContentView: View {
     ContentView()
 }
 
-
+*/
 
 /*
 import SwiftUI
